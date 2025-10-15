@@ -1,31 +1,33 @@
 package dev.emi.trinkets.mixin;
 
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
-
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
-
 import dev.emi.trinkets.TrinketModifiers;
-import dev.emi.trinkets.api.SlotAttributes;
-import dev.emi.trinkets.api.SlotReference;
-import dev.emi.trinkets.api.SlotType;
-import dev.emi.trinkets.api.Trinket;
-import dev.emi.trinkets.api.TrinketComponent;
-import dev.emi.trinkets.api.TrinketInventory;
-import dev.emi.trinkets.api.TrinketsApi;
+import dev.emi.trinkets.TrinketPlayerScreenHandler;
+import dev.emi.trinkets.api.*;
+import dev.emi.trinkets.api.TrinketEnums.DropRule;
+import dev.emi.trinkets.api.event.TrinketDropCallback;
 import dev.emi.trinkets.api.event.TrinketEquipCallback;
 import dev.emi.trinkets.api.event.TrinketUnequipCallback;
 import dev.emi.trinkets.payload.SyncInventoryPayload;
+import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.component.EnchantmentEffectComponentTypes;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.attribute.AttributeContainer;
+import net.minecraft.entity.attribute.EntityAttribute;
 import net.minecraft.entity.attribute.EntityAttributeInstance;
+import net.minecraft.entity.attribute.EntityAttributeModifier;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
 import net.minecraft.registry.entry.RegistryEntry;
 import net.minecraft.registry.tag.ItemTags;
-import net.minecraft.util.Identifier;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.util.Pair;
+import net.minecraft.world.GameRules;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -34,237 +36,250 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import dev.emi.trinkets.TrinketPlayerScreenHandler;
-import dev.emi.trinkets.api.SlotAttributes.SlotEntityAttribute;
-import dev.emi.trinkets.api.TrinketEnums.DropRule;
-import dev.emi.trinkets.api.event.TrinketDropCallback;
-import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
-import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.minecraft.enchantment.EnchantmentHelper;
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityType;
-import net.minecraft.entity.ItemEntity;
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.entity.attribute.AttributeContainer;
-import net.minecraft.entity.attribute.EntityAttribute;
-import net.minecraft.entity.attribute.EntityAttributeModifier;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NbtCompound;
-import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.util.math.MathHelper;
-import net.minecraft.world.GameRules;
-import net.minecraft.world.World;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
-/**
- * Trinket dropping on death, trinket EAMs, and trinket equip/unequip calls
- *
- * @author Emi
- */
 @Mixin(LivingEntity.class)
 public abstract class LivingEntityMixin extends Entity {
-	@Unique
-	private final Map<String, ItemStack> lastEquippedTrinkets = new HashMap<>();
 
-	@Shadow
-	public abstract AttributeContainer getAttributes();
+  @Unique
+  private final Map<String, ItemStack> lastEquippedTrinkets = new HashMap<>();
 
-	private LivingEntityMixin() {
-		super(null, null);
-	}
+  @Unique
+  private final Map<String, ItemStack> reusableContentUpdates = new HashMap<>();
+  @Unique
+  private final Map<String, ItemStack> reusableNewlyEquipped = new HashMap<>();
+  @Unique
+  private final Multimap<String, EntityAttributeModifier> reusableSlotMap = HashMultimap.create();
+  @Unique
+  private final Set<RegistryEntry<EntityAttribute>> reusableToRemove = Sets.newHashSet();
+  @Unique
+  private final Map<String, NbtCompound> reusableSyncMap = new HashMap<>();
 
-	@Inject(at = @At("HEAD"), method = "canFreeze", cancellable = true)
-	private void canFreeze(CallbackInfoReturnable<Boolean> cir) {
-        Optional<TrinketComponent> component = TrinketsApi.getTrinketComponent((LivingEntity) (Object) this);
-		if (component.isPresent()) {
-			for (Pair<SlotReference, ItemStack> equipped : component.get().getAllEquipped()) {
-				if (equipped.getRight().isIn(ItemTags.FREEZE_IMMUNE_WEARABLES)) {
-					cir.setReturnValue(false);
-					break;
-				}
-			}
-		}
-	}
+  @Shadow
+  public abstract AttributeContainer getAttributes();
 
-	@Inject(at = @At("TAIL"), method = "dropInventory")
-	private void dropInventory(CallbackInfo info) {
-		LivingEntity entity = (LivingEntity) (Object) this;
+  private LivingEntityMixin() {
+    super(null, null);
+  }
 
-		boolean keepInv = entity.getWorld().getGameRules().getBoolean(GameRules.KEEP_INVENTORY);
-		TrinketsApi.getTrinketComponent(entity).ifPresent(trinkets -> trinkets.forEach((ref, stack) -> {
-			if (stack.isEmpty()) {
-				return;
-			}
+  @Inject(at = @At("HEAD"), method = "canFreeze", cancellable = true)
+  private void canFreeze(CallbackInfoReturnable<Boolean> cir) {
+    Optional<TrinketComponent> component = TrinketsApi.getTrinketComponent((LivingEntity) (Object) this);
+    if (component.isPresent()) {
+      for (Pair<SlotReference, ItemStack> equipped : component.get().getAllEquipped()) {
+        if (equipped.getRight().isIn(ItemTags.FREEZE_IMMUNE_WEARABLES)) {
+          cir.setReturnValue(false);
+          break;
+        }
+      }
+    }
+  }
 
-			DropRule dropRule = TrinketsApi.getTrinket(stack.getItem()).getDropRule(stack, ref, entity);
+  @Inject(at = @At("TAIL"), method = "dropInventory")
+  private void dropInventory(CallbackInfo info) {
+    LivingEntity entity = (LivingEntity) (Object) this;
+    boolean keepInventory = entity.getWorld().getGameRules().getBoolean(GameRules.KEEP_INVENTORY);
 
-			dropRule = TrinketDropCallback.EVENT.invoker().drop(dropRule, stack, ref, entity);
+    TrinketsApi.getTrinketComponent(entity).ifPresent(trinkets -> {
+      for (Pair<SlotReference, ItemStack> equipped : trinkets.getAllEquipped()) {
+        SlotReference ref = equipped.getLeft();
+        ItemStack stack = equipped.getRight();
+        if (stack.isEmpty()) continue;
 
-			TrinketInventory inventory = ref.inventory();
+        Trinket trinket = TrinketsApi.getTrinket(stack.getItem());
+        DropRule dropRule = trinket.getDropRule(stack, ref, entity);
+        dropRule = TrinketDropCallback.EVENT.invoker().drop(dropRule, stack, ref, entity);
 
-			if (dropRule == DropRule.DEFAULT) {
-				dropRule = inventory.getSlotType().getDropRule();
-			}
+        TrinketInventory inventory = ref.inventory();
 
-			if (dropRule == DropRule.DEFAULT) {
-				if (keepInv && entity.getType() == EntityType.PLAYER) {
-					dropRule = DropRule.KEEP;
-				} else {
-					if (EnchantmentHelper.hasAnyEnchantmentsWith(stack, EnchantmentEffectComponentTypes.PREVENT_EQUIPMENT_DROP)) {
-						dropRule = DropRule.DESTROY;
-					} else {
-						dropRule = DropRule.DROP;
-					}
-				}
-			}
+        if (dropRule == DropRule.DEFAULT) dropRule = inventory.getSlotType().getDropRule();
+        if (dropRule == DropRule.DEFAULT) {
+          if (keepInventory && entity instanceof PlayerEntity) dropRule = DropRule.KEEP;
+          else dropRule = stackHasPreventDrop(stack) ? DropRule.DESTROY : DropRule.DROP;
+        }
 
-			switch (dropRule) {
-				case DROP:
-					dropFromEntity(stack);
-					// Fallthrough
-				case DESTROY:
-					inventory.setStack(ref.index(), ItemStack.EMPTY);
-					break;
-				default:
-					break;
-			}
-		}));
-	}
+        if (dropRule == DropRule.DROP) dropFromEntity(stack);
+        if (dropRule == DropRule.DROP || dropRule == DropRule.DESTROY) inventory.setStack(ref.index(), ItemStack.EMPTY);
+      }
+    });
+  }
 
-	@Unique
-	private void dropFromEntity(ItemStack stack) {
-		// Mimic player drop behavior for only players
-		if (((Entity) this) instanceof PlayerEntity player) {
-			ItemEntity entity = player.dropItem(stack, true, false);
-		} else {
-			ItemEntity entity = dropStack(stack);
-		}
-	}
+  @Unique
+  private boolean stackHasPreventDrop(ItemStack stack) {
+    return net.minecraft.enchantment.EnchantmentHelper.hasAnyEnchantmentsWith(stack, EnchantmentEffectComponentTypes.PREVENT_EQUIPMENT_DROP);
+  }
 
-	@Inject(at = @At("TAIL"), method = "tick")
-	private void tick(CallbackInfo info) {
-		LivingEntity entity = (LivingEntity) (Object) this;
-		if (entity.isRemoved()) {
-			return;
-		}
-		TrinketsApi.getTrinketComponent(entity).ifPresent(trinkets -> {
-			Map<String, ItemStack> newlyEquippedTrinkets = new HashMap<>();
-			Map<String, ItemStack> contentUpdates = new HashMap<>();
-			trinkets.forEach((ref, stack) -> {
-				TrinketInventory inventory = ref.inventory();
-				SlotType slotType = inventory.getSlotType();
-				int index = ref.index();
-				ItemStack oldStack = getOldStack(slotType, index);
-				ItemStack newStack = inventory.getStack(index);
-				ItemStack newStackCopy = newStack.copy();
-				String newRef = slotType.getGroup() + "/" + slotType.getName() + "/" + index;
+  @Unique
+  private void dropFromEntity(ItemStack stack) {
+    if (((Entity) this) instanceof PlayerEntity player) {
+      player.dropItem(stack, true, false);
+    } else {
+      dropStack(stack);
+    }
+  }
 
-				if (!ItemStack.areEqual(newStack, oldStack)) {
 
-					TrinketsApi.getTrinket(oldStack.getItem()).onUnequip(oldStack, ref, entity);
-					TrinketUnequipCallback.EVENT.invoker().onUnequip(oldStack, ref, entity);
-					TrinketsApi.getTrinket(newStack.getItem()).onEquip(newStack, ref, entity);
-					TrinketEquipCallback.EVENT.invoker().onEquip(newStack, ref, entity);
+  @Inject(at = @At("TAIL"), method = "tick")
+  private void tick(CallbackInfo info) {
+    LivingEntity entity = (LivingEntity) (Object) this;
+    if (entity.isRemoved()) return;
 
-					World world = this.getWorld();
-					if (!world.isClient) {
-						contentUpdates.put(newRef, newStackCopy);
+    TrinketsApi.getTrinketComponent(entity).ifPresent(trinkets -> {
+      reusableNewlyEquipped.clear();
+      reusableContentUpdates.clear();
+      reusableSyncMap.clear();
 
-						if (!oldStack.isEmpty()) {
-							Multimap<RegistryEntry<EntityAttribute>, EntityAttributeModifier> map = TrinketModifiers.get(oldStack, ref, entity);
-							Multimap<String, EntityAttributeModifier> slotMap = HashMultimap.create();
-							Set<RegistryEntry<EntityAttribute>> toRemove = Sets.newHashSet();
-							for (RegistryEntry<EntityAttribute> attr : map.keySet()) {
-								if (attr.hasKeyAndValue() && attr.value() instanceof SlotEntityAttribute slotAttr) {
-									slotMap.putAll(slotAttr.slot, map.get(attr));
-									toRemove.add(attr);
-								}
-							}
-							for (RegistryEntry<EntityAttribute> attr : toRemove) {
-								map.removeAll(attr);
-							}
-							//this.getAttributes().removeModifiers(map);
-							map.asMap().forEach((attribute, modifiers) -> {
-								EntityAttributeInstance entityAttributeInstance = this.getAttributes().getCustomInstance(attribute);
-								if (entityAttributeInstance != null) {
-									modifiers.forEach(modifier -> entityAttributeInstance.removeModifier(modifier.id()));
-								}
-							});
+      boolean serverSide = !entity.getWorld().isClient;
 
-							trinkets.removeModifiers(slotMap);
-						}
+      for (Pair<SlotReference, ItemStack> equipped : trinkets.getAllEquipped()) {
+        SlotReference ref = equipped.getLeft();
+        ItemStack newStack = equipped.getRight();
+        SlotType slotType = ref.inventory().getSlotType();
+        int index = ref.index();
+        String key = slotType.getGroup() + "/" + slotType.getName() + "/" + index;
 
-						if (!newStack.isEmpty()) {
-							Multimap<RegistryEntry<EntityAttribute>, EntityAttributeModifier> map = TrinketModifiers.get(newStack, ref, entity);
-							Multimap<String, EntityAttributeModifier> slotMap = HashMultimap.create();
-							Set<RegistryEntry<EntityAttribute>> toRemove = Sets.newHashSet();
-							for (RegistryEntry<EntityAttribute> attr : map.keySet()) {
-								if (attr.hasKeyAndValue() && attr.value() instanceof SlotEntityAttribute slotAttr) {
-									slotMap.putAll(slotAttr.slot, map.get(attr));
-									toRemove.add(attr);
-								}
-							}
-							for (RegistryEntry<EntityAttribute> attr : toRemove) {
-								map.removeAll(attr);
-							}
-							//this.getAttributes().addTemporaryModifiers(map);
-							map.forEach((attribute, attributeModifier) -> {
-								EntityAttributeInstance entityAttributeInstance = this.getAttributes().getCustomInstance(attribute);
-								if (entityAttributeInstance != null) {
-									entityAttributeInstance.removeModifier(attributeModifier.id());
-									entityAttributeInstance.addTemporaryModifier(attributeModifier);
-								}
+        ItemStack oldStack = getOldStack(slotType, index);
 
-							});
-							trinkets.addTemporaryModifiers(slotMap);
-						}
-					}
-				}
-				TrinketsApi.getTrinket(newStack.getItem()).tick(newStack, ref, entity);
-				ItemStack tickedStack = inventory.getStack(index);
-				// Avoid calling equip/unequip on stacks that mutate themselves
-				if (tickedStack.getItem() == newStackCopy.getItem()) {
-					newlyEquippedTrinkets.put(newRef, tickedStack.copy());
-				} else {
-					newlyEquippedTrinkets.put(newRef, newStackCopy);
-				}
-			});
+        Trinket newTrinket = TrinketsApi.getTrinket(newStack.getItem());
+        Trinket oldTrinket = TrinketsApi.getTrinket(oldStack.getItem());
 
-			World world = this.getWorld();
-			if (!world.isClient) {
-				Set<TrinketInventory> inventoriesToSend = trinkets.getTrackingUpdates();
+        if (!ItemStack.areEqual(newStack, oldStack)) {
+          oldTrinket.onUnequip(oldStack, ref, entity);
+          TrinketUnequipCallback.EVENT.invoker().onUnequip(oldStack, ref, entity);
+          newTrinket.onEquip(newStack, ref, entity);
+          TrinketEquipCallback.EVENT.invoker().onEquip(newStack, ref, entity);
 
-				if (!contentUpdates.isEmpty() || !inventoriesToSend.isEmpty()) {
-                    Map<String, NbtCompound> map = new HashMap<>();
+          if (serverSide) {
+            handleModifiers(entity, trinkets, ref, oldStack, newStack, reusableSlotMap, reusableToRemove);
+            reusableContentUpdates.put(key, newStack.copy());
+          }
+        }
 
-					for (TrinketInventory trinketInventory : inventoriesToSend) {
-						map.put(trinketInventory.getSlotType().getId(), trinketInventory.getSyncTag());
-					}
-                    SyncInventoryPayload packet = new SyncInventoryPayload(this.getId(), contentUpdates, map);
+        newTrinket.tick(newStack, ref, entity);
+        reusableNewlyEquipped.put(key, ref.inventory().getStack(index).copy());
+      }
 
-					for (ServerPlayerEntity player : PlayerLookup.tracking(entity)) {
-						ServerPlayNetworking.send(player, packet);
-					}
+      if (serverSide && (!reusableContentUpdates.isEmpty() || !trinkets.getTrackingUpdates().isEmpty())) {
+        for (TrinketInventory inv : trinkets.getTrackingUpdates()) {
+          reusableSyncMap.put(inv.getSlotType().getId(), inv.getSyncTag());
+        }
 
-					if (entity instanceof ServerPlayerEntity serverPlayer) {
-						ServerPlayNetworking.send(serverPlayer, packet);
+        SyncInventoryPayload packet = new SyncInventoryPayload(
+          this.getId(),
+          reusableContentUpdates.isEmpty() ? Map.of() : reusableContentUpdates,
+          reusableSyncMap
+        );
 
-						if (!inventoriesToSend.isEmpty()) {
-							((TrinketPlayerScreenHandler) serverPlayer.playerScreenHandler).trinkets$updateTrinketSlots(false);
-						}
-					}
+        for (ServerPlayerEntity player : PlayerLookup.tracking(entity)) {
+          ServerPlayNetworking.send(player, packet);
+        }
 
-					inventoriesToSend.clear();
-				}
-			}
+        if (entity instanceof ServerPlayerEntity) {
+          ServerPlayerEntity serverPlayer = (ServerPlayerEntity) entity;
+          ServerPlayNetworking.send(serverPlayer, packet);
+          if (!trinkets.getTrackingUpdates().isEmpty()) {
+            ((TrinketPlayerScreenHandler) serverPlayer.playerScreenHandler).trinkets$updateTrinketSlots(false);
+          }
+        }
 
-			lastEquippedTrinkets.clear();
-			lastEquippedTrinkets.putAll(newlyEquippedTrinkets);
-		});
-	}
+        trinkets.getTrackingUpdates().clear();
+      }
 
-	@Unique
-	private ItemStack getOldStack(SlotType type, int index) {
-		return lastEquippedTrinkets.getOrDefault(type.getGroup() + "/" + type.getName() + "/" + index, ItemStack.EMPTY);
-	}
+      lastEquippedTrinkets.clear();
+      lastEquippedTrinkets.putAll(reusableNewlyEquipped);
+    });
+  }
+
+  @Unique
+  private ItemStack getOldStack(SlotType type, int index) {
+    return lastEquippedTrinkets.getOrDefault(type.getGroup() + "/" + type.getName() + "/" + index, ItemStack.EMPTY);
+  }
+
+  @Unique
+  private void handleModifiers(LivingEntity entity, TrinketComponent trinkets, SlotReference ref,
+                               ItemStack oldStack, ItemStack newStack,
+                               Multimap<String, EntityAttributeModifier> slotMap,
+                               Set<RegistryEntry<EntityAttribute>> toRemove) {
+    removeModifiers(entity, trinkets, oldStack, ref, slotMap, toRemove);
+    addModifiers(entity, trinkets, newStack, ref, slotMap, toRemove);
+  }
+
+  @Unique
+  private void removeModifiers(LivingEntity entity, TrinketComponent trinkets, ItemStack stack, SlotReference ref,
+                               Multimap<String, EntityAttributeModifier> slotMap,
+                               Set<RegistryEntry<EntityAttribute>> toRemove) {
+    if (stack.isEmpty()) return;
+
+    Multimap<RegistryEntry<EntityAttribute>, EntityAttributeModifier> modifiersMap = TrinketModifiers.get(stack, ref, entity);
+    if (modifiersMap.isEmpty()) return;
+
+    slotMap.clear();
+    toRemove.clear();
+
+    // Collect SlotEntityAttributes and move to slotMap
+    for (RegistryEntry<EntityAttribute> attr : modifiersMap.keySet()) {
+      if (attr.hasKeyAndValue() && attr.value() instanceof SlotAttributes.SlotEntityAttribute slotAttr) {
+        slotMap.putAll(slotAttr.slot, modifiersMap.get(attr));
+        toRemove.add(attr);
+      }
+    }
+
+    // Remove SlotEntityAttributes from original map
+    for (RegistryEntry<EntityAttribute> attr : toRemove) {
+      modifiersMap.removeAll(attr);
+    }
+
+    // Remove remaining modifiers from entity
+    modifiersMap.asMap().forEach((attribute, modifiers) -> {
+      EntityAttributeInstance instance = entity.getAttributes().getCustomInstance(attribute);
+      if (instance != null) {
+        modifiers.forEach(mod -> instance.removeModifier(mod.id()));
+      }
+    });
+
+    trinkets.removeModifiers(slotMap);
+  }
+
+  @Unique
+  private void addModifiers(LivingEntity entity, TrinketComponent trinkets, ItemStack stack, SlotReference ref,
+                            Multimap<String, EntityAttributeModifier> slotMap,
+                            Set<RegistryEntry<EntityAttribute>> toRemove) {
+    if (stack.isEmpty()) return;
+
+    Multimap<RegistryEntry<EntityAttribute>, EntityAttributeModifier> modifiersMap = TrinketModifiers.get(stack, ref, entity);
+    if (modifiersMap.isEmpty()) return;
+
+    slotMap.clear();
+    toRemove.clear();
+
+    // Collect SlotEntityAttributes and move to slotMap
+    for (RegistryEntry<EntityAttribute> attr : modifiersMap.keySet()) {
+      if (attr.hasKeyAndValue() && attr.value() instanceof SlotAttributes.SlotEntityAttribute slotAttr) {
+        slotMap.putAll(slotAttr.slot, modifiersMap.get(attr));
+        toRemove.add(attr);
+      }
+    }
+
+    // Remove SlotEntityAttributes from original map
+    for (RegistryEntry<EntityAttribute> attr : toRemove) {
+      modifiersMap.removeAll(attr);
+    }
+
+    // Add remaining modifiers to entity temporarily
+    modifiersMap.asMap().forEach((attribute, modifiers) -> {
+      EntityAttributeInstance instance = entity.getAttributes().getCustomInstance(attribute);
+      if (instance != null) {
+        modifiers.forEach(mod -> {
+          instance.removeModifier(mod.id());
+          instance.addTemporaryModifier(mod);
+        });
+      }
+    });
+
+    trinkets.addTemporaryModifiers(slotMap);
+  }
+
 }
